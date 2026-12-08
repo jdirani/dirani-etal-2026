@@ -3,10 +3,12 @@ Group-level statistical testing utilities for neuroimaging analysis.
 """
 
 import numpy as np
-from scipy.stats import ttest_1samp
 from nilearn.image import smooth_img, math_img, new_img_like
 from nilearn.maskers import NiftiMasker
 from nilearn.glm import threshold_stats_img
+from scipy.stats import ttest_1samp, t as tdist, norm
+
+
 
 
 def group_level_1sample_ttest(
@@ -102,13 +104,30 @@ def group_level_1sample_ttest(
     
     t_vals, p_vals = ttest_1samp(group_data, popmean=popmean, axis=0)
     t_map_img = masker.inverse_transform(t_vals)
+    df = group_data.shape[0] - 1
 
-    # Step 4: Multiple comparisons correction
+
+    
+
+    # Step 3b: Convert t to z via the t(df) p-values, since
+    # threshold_stats_img assumes the input map is in z units
+    if two_sided:
+        p_t = 2 * tdist.sf(np.abs(t_vals), df)
+        z_vals = np.sign(t_vals) * norm.isf(p_t / 2)
+    else:
+        p_t = tdist.sf(t_vals, df)
+        z_vals = norm.isf(p_t)
+    z_vals = np.nan_to_num(z_vals, nan=0.0, posinf=40.0, neginf=-40.0)
+    z_map_img = masker.inverse_transform(z_vals)
+
+    
+
+    # Step 4: Multiple comparisons correction (on the z-map)
     if verbose:
         print(f"Applying {height_control.upper()} correction (alpha={alpha})...")
     
-    thresholded_map, t_threshold = threshold_stats_img(
-        stat_img=t_map_img,
+    thresholded_z_map, z_threshold = threshold_stats_img(
+        stat_img=z_map_img,
         mask_img=mask_img,
         alpha=alpha,
         height_control=height_control,
@@ -116,7 +135,19 @@ def group_level_1sample_ttest(
         two_sided=two_sided
     )
     
-    n_sig_voxels = np.sum(thresholded_map.get_fdata() != 0)
+    # Put t-values back in surviving voxels; express the threshold in t units
+    sig = thresholded_z_map.get_fdata() != 0
+    thresholded_map = new_img_like(t_map_img, np.where(sig, t_map_img.get_fdata(), 0))
+    if np.isfinite(z_threshold):
+        p_thr = norm.sf(z_threshold)        # one-tailed p at the z cutoff
+        t_threshold = tdist.isf(p_thr, df)  # same tail probability under t(df)
+    else:
+        t_threshold = np.inf
+    
+    n_sig_voxels = int(sig.sum())
+
+
+
 
     # Step 5: Create binary significance mask
     significance_mask = math_img("img != 0", img=thresholded_map)
@@ -135,7 +166,8 @@ def group_level_1sample_ttest(
     results = {
         'significance_mask': significance_mask,
         'thresholded_t_map': thresholded_map,
-        'tthreshold': t_threshold
+        'tthreshold': t_threshold,
+        't_map': t_map_img
     }
 
     return results
@@ -284,3 +316,67 @@ def calculate_contrast_coeffs_from_featurelists(group_coeffs, features_to_compar
 
     average_contrast_coeffs_img = average_list_of_imgs(group_contrast_coeffs)
     return average_contrast_coeffs_img, group_contrast_coeffs
+
+
+
+
+# ---------------------------------------------------------------------------
+# Bayes factors: JZS prior (Rouder et al., 2009), Cauchy scale r
+# ---------------------------------------------------------------------------
+import warnings
+from scipy import integrate
+from scipy.stats import nct, cauchy
+
+
+def jzs_bayes_factor(t, n, r=0.707, alternative='two-sided'):
+    """
+    JZS Bayes factor for a one-sample (or paired) t-test.
+
+    two-sided : BF10 (pingouin's implementation of Rouder et al., 2009)
+    'greater' : BF+0 = BF10 * P(delta > 0 | data) / P(delta > 0), with a half-Cauchy prior
+    'less'    : BF-0, analogously
+    """
+    import pingouin as pg
+    t = float(t)
+    if not np.isfinite(t):
+        return np.nan
+    bf10 = float(pg.bayesfactor_ttest(t, nx=n, r=r))
+    if alternative == 'two-sided':
+        return bf10
+
+    # Posterior mass of delta > 0. Beyond |t| > 8 it is 0 or 1 to within 1e-4
+    # (and the noncentral-t density becomes numerically unstable there).
+    if abs(t) > 8:
+        p_pos = 1.0 if t > 0 else 0.0
+    else:
+        df, sq = n - 1, np.sqrt(n)
+        f = lambda d: nct.pdf(t, df, d * sq) * cauchy.pdf(d, 0, r)
+        lo, hi = (t - 30) / sq, (t + 30) / sq   # likelihood is negligible outside this window
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            a = integrate.quad(f, max(lo, 0), max(hi, 0), limit=200)[0] if hi > 0 else 0.0
+            b = integrate.quad(f, min(lo, 0), min(hi, 0), limit=200)[0] if lo < 0 else 0.0
+        p_pos = a / (a + b)
+
+    p = p_pos if alternative == 'greater' else 1 - p_pos
+    return 2 * bf10 * p
+
+
+def bayes_factor_map(t_map_img, n, mask_img, r=0.707, alternative='two-sided', n_grid=2000):
+    """
+    Convert a group t-map into a voxelwise log10 Bayes factor map.
+    The BF depends only on t and n, so it is evaluated on a fine grid of t-values
+    and interpolated (exact to within grid resolution, and fast).
+    Returns a Nifti image of log10(BF) within mask_img.
+    """
+    masker = NiftiMasker(mask_img=mask_img).fit()
+    t_vals = masker.transform(t_map_img).ravel()
+    finite = np.isfinite(t_vals)
+
+    grid = np.linspace(t_vals[finite].min(), t_vals[finite].max(), n_grid)
+    bf_grid = np.array([jzs_bayes_factor(tv, n, r=r, alternative=alternative) for tv in grid])
+    log_bf_grid = np.log10(np.clip(bf_grid, 1e-12, None))
+
+    log_bf = np.full(t_vals.shape, np.nan)
+    log_bf[finite] = np.interp(t_vals[finite], grid, log_bf_grid)
+    return masker.inverse_transform(log_bf)
